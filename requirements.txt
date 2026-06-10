@@ -1,0 +1,6 @@
+# AISDLC — AI-Powered Software Development Life Cycle
+# Core dependencies for the multi-agent SDLC pipeline
+
+anthropic>=0.39.0
+requests>=2.31.0
+python-dotenv>=1.0.0

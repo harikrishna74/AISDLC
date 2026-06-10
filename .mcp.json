@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "draw-io": {
+      "type": "http",
+      "url": "https://mcp.draw.io/mcp"
+    },
+    "ado": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@azure-devops/mcp",
+        "Infinite-Talent"
+      ]
+    }
+  }
+}
