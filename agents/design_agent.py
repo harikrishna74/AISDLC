@@ -9,9 +9,10 @@ Responsibilities
   5. Pass a design summary to the Implementation Agent.
 
 Stitch MCP Integration
-  Stitch is a Figma-compatible design-generation MCP.
-  Set STITCH_MCP_ENDPOINT and STITCH_API_KEY in your environment.
-  If Stitch is unavailable, the agent falls back to a detailed
+  Stitch is Google's design-generation service, accessed here through the
+  `stitch` MCP server declared in .mcp.json (NOT via raw HTTP calls). Set
+  STITCH_API_KEY in your environment so the MCP server can authenticate.
+  If the Stitch MCP server is unavailable, the agent falls back to a detailed
   text-based design specification.
 """
 from __future__ import annotations
@@ -20,17 +21,17 @@ import json
 import sys
 from pathlib import Path
 
-import requests
-
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from agents.base_agent import BaseAgent
+from agents.mcp_client import MCPError
 from config.settings import (
     ARCHITECTURE_FILE,
     DESIGN_FILE,
     DESIGNS_DIR,
-    STITCH_API_KEY,
-    STITCH_MCP_ENDPOINT,
+    STITCH_DEVICE_TYPE,
+    STITCH_MCP_SERVER,
+    STITCH_PROJECT_TITLE,
 )
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -115,39 +116,50 @@ class DesignAgent(BaseAgent):
     name = "DesignAgent"
     emoji = "🎨"
 
-    # ── Stitch MCP ────────────────────────────────────────────────────────────
+    # ── Stitch (via the `stitch` MCP server) ──────────────────────────────────
 
-    def _call_stitch(self, screen: dict) -> dict | None:
-        """
-        Call the Stitch MCP API for a single screen.
-        Returns the response dict or None if unavailable.
-        """
-        if not STITCH_MCP_ENDPOINT:
-            return None
+    def _create_stitch_project(self) -> str | None:
+        """Create a Stitch project via MCP and return its ID, or None on failure."""
         try:
-            resp = requests.post(
-                STITCH_MCP_ENDPOINT,
-                headers={
-                    "Authorization": f"Bearer {STITCH_API_KEY}",
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "prompt": screen["prompt"],
-                    "width": screen.get("width", 1440),
-                    "height": screen.get("height", 900),
-                },
-                timeout=60,
+            result = self.mcp.call_tool(
+                STITCH_MCP_SERVER,
+                "create_project",
+                {"title": STITCH_PROJECT_TITLE},
             )
-            resp.raise_for_status()
-            return resp.json()
-        except Exception as exc:
+        except MCPError as exc:
+            self.log.warning("Could not create Stitch project: %s", exc)
+            return None
+
+        project_id = self._extract_project_id(result)
+        if project_id:
+            self.log.info("Created Stitch project %s", project_id)
+        else:
+            self.log.warning("Stitch project response had no id: %s", result)
+        return project_id
+
+    def _call_stitch(self, screen: dict, project_id: str) -> dict | None:
+        """
+        Generate a single screen through the Stitch MCP server.
+        Returns the screen result dict or None if the call fails.
+        """
+        try:
+            return self.mcp.call_tool(
+                STITCH_MCP_SERVER,
+                "generate_screen_from_text",
+                {
+                    "projectId": project_id,
+                    "prompt": screen["prompt"],
+                    "deviceType": STITCH_DEVICE_TYPE,
+                },
+            )
+        except MCPError as exc:
             self.log.warning("Stitch MCP call failed for '%s': %s", screen["name"], exc)
             return None
 
     def _generate_stitch_designs(self, design_spec_md: str) -> list[dict]:
         """
-        Parse design spec for Stitch prompts and call the MCP for each screen.
-        Returns list of {name, stitch_result} dicts.
+        Parse the design spec for Stitch prompts and generate each screen via
+        the Stitch MCP server. Returns a list of {name, prompt, stitch_result}.
         """
         self.log.info("Extracting Stitch prompts from design spec…")
         payload = self.ask_claude_json(
@@ -155,10 +167,14 @@ class DesignAgent(BaseAgent):
             "Design spec:\n\n" + design_spec_md,
         )
         screens = payload.get("screens", [])
+        if not screens:
+            return []
+
+        project_id = self._create_stitch_project()
         results = []
         for screen in screens:
             self.log.info("Generating Stitch design for screen: %s", screen["name"])
-            result = self._call_stitch(screen)
+            result = self._call_stitch(screen, project_id) if project_id else None
             results.append({"name": screen["name"], "prompt": screen["prompt"], "stitch_result": result})
             if result:
                 # Save individual screen output
@@ -168,6 +184,22 @@ class DesignAgent(BaseAgent):
             else:
                 self.log.info("  ⚠ Stitch unavailable — prompt saved for manual use")
         return results
+
+    @staticmethod
+    def _extract_project_id(result: object) -> str | None:
+        """Dig a project id out of a Stitch create_project response."""
+        if isinstance(result, list):
+            result = result[0] if result else {}
+        if not isinstance(result, dict):
+            return None
+        # Try common shapes: {"id": ...}, {"projectId": ...}, {"name": "projects/123"}
+        for key in ("projectId", "id"):
+            if result.get(key):
+                return str(result[key]).split("/")[-1]
+        name = result.get("name")
+        if name:
+            return str(name).split("/")[-1]
+        return None
 
     # ── Main ──────────────────────────────────────────────────────────────────
 
@@ -193,7 +225,7 @@ class DesignAgent(BaseAgent):
 
         # 2. Stitch MCP calls (per-screen visual generation)
         stitch_results = []
-        if STITCH_MCP_ENDPOINT:
+        if self.mcp.has_server(STITCH_MCP_SERVER):
             stitch_results = self._generate_stitch_designs(design_spec_md)
             self.log.info(
                 "Stitch generated %d screens (%d successful).",
@@ -202,8 +234,8 @@ class DesignAgent(BaseAgent):
             )
         else:
             self.log.warning(
-                "STITCH_MCP_ENDPOINT not configured — skipping visual generation. "
-                "Set the env var to enable Stitch."
+                "Stitch MCP server '%s' not found in .mcp.json — skipping visual "
+                "generation. Add it to enable Stitch.", STITCH_MCP_SERVER
             )
 
         # 3. Compact summary for Implementation Agent

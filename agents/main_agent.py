@@ -7,15 +7,19 @@ Responsibilities
   3. Package the raw ticket data + analysis and hand off to
      the Requirements Agent.
 
-Environment variables required
-  AZURE_ORG_URL   e.g. https://dev.azure.com/myorg
-  AZURE_PROJECT   e.g. MyProject
-  AZURE_PAT       Personal Access Token with Work Items read scope
+Azure Boards access
+  Tickets are fetched through the `ado` MCP server (declared in .mcp.json),
+  NOT via the Azure DevOps REST API. Authentication is handled by the MCP
+  server itself (Azure CLI login). The only configuration this agent needs is
+  the project name (AZURE_PROJECT), and even that is optional — the MCP server
+  prompts for / infers a project when omitted.
+
+Environment variables
+  AZURE_PROJECT     e.g. MyProject   (optional — used to scope WIQL queries)
   ANTHROPIC_API_KEY
 """
 from __future__ import annotations
 
-import base64
 import json
 import sys
 from pathlib import Path
@@ -23,10 +27,8 @@ from pathlib import Path
 # Allow imports from project root when run directly
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-import requests
-
 from agents.base_agent import BaseAgent
-from config.settings import AZURE_ORG_URL, AZURE_PAT, AZURE_PROJECT
+from config.settings import ADO_MCP_SERVER, AZURE_PROJECT
 
 # ─────────────────────────────────────────────────────────────────────────────
 SYSTEM_PROMPT = """
@@ -60,47 +62,71 @@ class MainAgent(BaseAgent):
     name = "MainAgent"
     emoji = "🎯"
 
-    # ── Azure Boards helpers ──────────────────────────────────────────────────
+    # ── Azure Boards helpers (via the `ado` MCP server) ───────────────────────
 
-    def _auth_header(self) -> dict:
-        token = base64.b64encode(f":{AZURE_PAT}".encode()).decode()
-        return {
-            "Authorization": f"Basic {token}",
-            "Content-Type": "application/json",
-        }
+    def _ado_args(self, **extra) -> dict:
+        """Build tool arguments, attaching the project only when configured."""
+        args = dict(extra)
+        if AZURE_PROJECT:
+            args["project"] = AZURE_PROJECT
+        return args
 
     def fetch_ticket(self, work_item_id: int) -> dict:
-        """Fetch a single work item from Azure DevOps Boards."""
-        url = (
-            f"{AZURE_ORG_URL}/{AZURE_PROJECT}/_apis/wit/workitems"
-            f"/{work_item_id}?$expand=all&api-version=7.1"
+        """Fetch a single work item from Azure Boards via the `ado` MCP server."""
+        self.log.info("Fetching Azure Boards ticket #%s via MCP …", work_item_id)
+        result = self.mcp.call_tool(
+            ADO_MCP_SERVER,
+            "wit_get_work_item",
+            self._ado_args(id=int(work_item_id), expand="all"),
         )
-        self.log.info("Fetching Azure Boards ticket #%s …", work_item_id)
-        resp = requests.get(url, headers=self._auth_header(), timeout=30)
-        resp.raise_for_status()
-        return resp.json()
+        return self._normalize_work_item(result)
 
     def fetch_tickets_by_query(self, wiql: str) -> list[dict]:
         """
-        Run a WIQL query and return the matching work items.
+        Run a WIQL query through the `ado` MCP server and return the matching
+        work items (fully expanded).
 
         Example WIQL:
             SELECT [System.Id] FROM WorkItems
             WHERE [System.TeamProject] = 'MyProject'
             AND [System.State] = 'Active'
         """
-        query_url = (
-            f"{AZURE_ORG_URL}/{AZURE_PROJECT}/_apis/wit/wiql?api-version=7.1"
+        self.log.info("Running WIQL query via MCP …")
+        result = self.mcp.call_tool(
+            ADO_MCP_SERVER,
+            "wit_query_by_wiql",
+            self._ado_args(wiql=wiql),
         )
-        resp = requests.post(
-            query_url,
-            headers=self._auth_header(),
-            json={"query": wiql},
-            timeout=30,
-        )
-        resp.raise_for_status()
-        ids = [item["id"] for item in resp.json().get("workItems", [])]
+        ids = self._extract_ids(result)
+        self.log.info("WIQL matched %d work item(s).", len(ids))
         return [self.fetch_ticket(wid) for wid in ids]
+
+    @staticmethod
+    def _normalize_work_item(result: object) -> dict:
+        """Coerce an MCP work-item payload into the {id, fields} shape agents expect."""
+        if isinstance(result, list):
+            result = result[0] if result else {}
+        if not isinstance(result, dict):
+            raise ValueError(f"Unexpected work item payload from MCP: {result!r}")
+        # ado MCP already returns {id, fields, ...}; pass through unchanged.
+        return result
+
+    @staticmethod
+    def _extract_ids(result: object) -> list[int]:
+        """Pull work-item IDs out of a WIQL MCP response (shape varies slightly)."""
+        if isinstance(result, dict):
+            rows = result.get("workItems") or result.get("workitems") or []
+        elif isinstance(result, list):
+            rows = result
+        else:
+            rows = []
+        ids: list[int] = []
+        for row in rows:
+            if isinstance(row, dict) and "id" in row:
+                ids.append(int(row["id"]))
+            elif isinstance(row, int):
+                ids.append(row)
+        return ids
 
     # ── Simulate a ticket (used when Azure is not configured) ─────────────────
 

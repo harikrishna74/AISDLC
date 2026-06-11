@@ -17,6 +17,7 @@ from pathlib import Path
 
 import anthropic
 
+from agents.mcp_client import mcp
 from config.settings import ANTHROPIC_API_KEY, CLAUDE_MODEL, MAX_TOKENS
 
 # ─── Logger setup ─────────────────────────────────────────────────────────────
@@ -39,6 +40,10 @@ class BaseAgent(ABC):
         self.client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
         self.model = CLAUDE_MODEL
         self.max_tokens = MAX_TOKENS
+        # Shared MCP gateway — agents reach Azure Boards, Stitch, Git and
+        # draw.io through MCP servers (see agents/mcp_client.py) rather than
+        # calling those REST APIs directly.
+        self.mcp = mcp
 
     # ── Core interface ────────────────────────────────────────────────────────
 

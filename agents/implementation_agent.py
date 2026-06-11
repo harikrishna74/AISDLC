@@ -27,10 +27,14 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from agents.base_agent import BaseAgent
+from agents.mcp_client import MCPError
 from config.settings import (
     APP_DIR,
     ARCHITECTURE_FILE,
+    BASE_DIR,
     DESIGN_FILE,
+    GIT_AUTOCOMMIT,
+    GIT_MCP_SERVER,
     LOCAL_HOST,
     LOCAL_PORT,
     REQUIREMENTS_FILE,
@@ -168,6 +172,43 @@ class ImplementationAgent(BaseAgent):
             self.log.info("Installing npm dependencies…")
             subprocess.run(["npm", "install", "--prefix", str(APP_DIR), "--silent"], check=True)
 
+    # ── Version control (via the `git` MCP server) ────────────────────────────
+
+    def _git_commit(self, written: list[Path]) -> str | None:
+        """
+        Stage and commit the generated files through the `git` MCP server.
+        Opt-in via GIT_AUTOCOMMIT. Returns a short status string or None.
+        """
+        if not written:
+            return None
+        if not self.mcp.has_server(GIT_MCP_SERVER):
+            self.log.warning(
+                "git MCP server '%s' not in .mcp.json — skipping commit.", GIT_MCP_SERVER
+            )
+            return None
+
+        repo_path = str(BASE_DIR)
+        # Paths relative to the repo root, as git expects.
+        rel_files = [str(p.relative_to(BASE_DIR)) for p in written]
+        try:
+            self.mcp.call_tool(
+                GIT_MCP_SERVER, "git_add", {"repo_path": repo_path, "files": rel_files}
+            )
+            self.mcp.call_tool(
+                GIT_MCP_SERVER,
+                "git_commit",
+                {
+                    "repo_path": repo_path,
+                    "message": f"AISDLC: generate application code ({len(rel_files)} files)",
+                },
+            )
+        except MCPError as exc:
+            self.log.warning("git MCP commit failed: %s", exc)
+            return None
+
+        self.log.info("Committed %d generated files via git MCP.", len(rel_files))
+        return f"committed {len(rel_files)} files"
+
     # ── Main ──────────────────────────────────────────────────────────────────
 
     def run(self, context: dict) -> dict:
@@ -205,6 +246,11 @@ class ImplementationAgent(BaseAgent):
         # 2. Generate code
         written = self._write_all_files(plan, context_block)
 
+        # 2b. Commit generated code through the git MCP server (opt-in).
+        git_status = None
+        if GIT_AUTOCOMMIT:
+            git_status = self._git_commit(written)
+
         # 3. Install dependencies
         try:
             self._install_deps(plan)
@@ -225,6 +271,7 @@ class ImplementationAgent(BaseAgent):
         context["app_dir"] = str(APP_DIR)
         context["implementation_plan"] = plan
         context["generated_files"] = [str(p) for p in written]
+        context["git_commit"] = git_status
         context["server_url"] = server_url
         context["server_process"] = proc
 

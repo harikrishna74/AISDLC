@@ -20,13 +20,17 @@ Usage
   # Skip code deployment (generate artefacts only):
   python pipeline.py --mock --no-deploy
 
-Environment variables required for full run:
+External systems are accessed through MCP servers declared in .mcp.json
+(Azure Boards → `ado`, Stitch → `stitch`, Git → `git`, draw.io → `draw-io`),
+not via direct REST API calls.
+
+Environment variables for a full run:
   ANTHROPIC_API_KEY   (always required)
-  AZURE_ORG_URL       (skip with --mock)
-  AZURE_PROJECT       (skip with --mock)
-  AZURE_PAT           (skip with --mock)
-  STITCH_MCP_ENDPOINT (optional — enables visual design generation)
-  STITCH_API_KEY      (optional)
+  AZURE_PROJECT       (optional — scopes the `ado` MCP work-item queries)
+  STITCH_API_KEY      (optional — auth for the `stitch` MCP server)
+  GIT_AUTOCOMMIT      (optional — set true to commit generated code via git MCP)
+Azure DevOps auth is handled by the `ado` MCP server (Azure CLI login),
+so no PAT is needed here.
 """
 from __future__ import annotations
 
