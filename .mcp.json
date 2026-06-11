@@ -11,6 +11,14 @@
         "@azure-devops/mcp",
         "Infinite-Talent"
       ]
+    },
+     "stitch": {
+      "type": "http",
+      "url": "https://stitch.googleapis.com/mcp",
+      "headers": {
+        "Accept": "application/json",
+        "X-Goog-Api-Key": "YOUR_STITCH_API_KEY_HERE"
+      }
     }
   }
 }
